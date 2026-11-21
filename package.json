@@ -1,0 +1,38 @@
+{
+  "name": "playwright-rca-reporter",
+  "version": "1.0.0",
+  "description": "Playwright reporter that classifies failures with heuristic root-cause analysis and a self-contained HTML report.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "require": "./dist/index.js",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepare": "tsc"
+  },
+  "keywords": [
+    "playwright",
+    "reporter",
+    "rca",
+    "testing"
+  ],
+  "license": "UNLICENSED",
+  "author": "Ivan Kovalyov",
+  "peerDependencies": {
+    "@playwright/test": ">=1.40.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.61.1",
+    "@types/node": "^26.1.1",
+    "typescript": "^5.9.3"
+  }
+}
