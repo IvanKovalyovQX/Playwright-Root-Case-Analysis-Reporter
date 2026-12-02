@@ -4,6 +4,9 @@
   "description": "Playwright reporter that classifies failures with heuristic root-cause analysis and a self-contained HTML report.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "rca-site": "dist/site-cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -13,11 +16,15 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE",
+    "README.md"
   ],
   "scripts": {
-    "build": "tsc",
-    "prepare": "tsc"
+    "build": "rm -rf dist && tsc",
+    "prepare": "rm -rf dist && tsc",
+    "test": "rm -rf .test-build && tsc -p tsconfig.test.json && node --test \".test-build/test/*.test.js\"",
+    "test:coverage": "rm -rf .test-build && tsc -p tsconfig.test.json && node --test --experimental-test-coverage --test-coverage-include=\".test-build/src/**\" \".test-build/test/*.test.js\""
   },
   "keywords": [
     "playwright",
@@ -25,7 +32,7 @@
     "rca",
     "testing"
   ],
-  "license": "UNLICENSED",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "Ivan Kovalyov",
   "peerDependencies": {
     "@playwright/test": ">=1.40.0"
