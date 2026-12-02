@@ -1,15 +1,16 @@
 import type {
+  DiagnosticCategory,
   ApiCallSnapshot,
   AttemptSnapshot,
   ClusterSnapshot,
   Evidence,
-  FailureCategory,
-  FailureLayer,
   RootCause,
+  StepSnapshot,
   TestSnapshot,
-} from "./types";
+} from "../types";
+import { normalizeSignature } from "./fingerprint";
 
-type RuleContext = {
+type Context = {
   message: string;
   stack: string;
   snippet: string;
@@ -23,29 +24,25 @@ type RuleContext = {
   inHook: boolean;
 };
 
-type Classification = {
-  category: FailureCategory;
-  layer: FailureLayer;
-  title: string;
-  symptom: string;
-  summary: string;
-  confidence: number;
-  nextSteps: string[];
-  avoid: string[];
-  evidence: Evidence[];
+type Classification = Omit<RootCause, "signature">;
+
+type Rule = {
+  match: (ctx: Context) => boolean;
+  classify: (ctx: Context) => Classification;
 };
 
-const LOCATOR_RE =
-  /waiting for ((?:locator|getBy(?:Role|Text|Label|Placeholder|AltText|Title|TestId))\((?:[^()\n]|\([^()\n]*\))*\))|((?:locator|getBy(?:Role|Text|Label|Placeholder|AltText|Title|TestId))\((?:[^()\n]|\([^()\n]*\))*\))/i;
+const LOCATOR_RE = /waiting for ((?:locator|getBy(?:Role|Text|Label|Placeholder|AltText|Title|TestId))\((?:[^()\n]|\([^()\n]*\))*\))|((?:locator|getBy(?:Role|Text|Label|Placeholder|AltText|Title|TestId))\((?:[^()\n]|\([^()\n]*\))*\))/i;
 const TIMEOUT_RE = /timeout(?: of)?\s+(\d+)\s*ms/i;
-const EXPECTED_RE = /Expected:?\s*(.+)/i;
-const RECEIVED_RE = /Received:?\s*(.+)/i;
+// Playwright prints the values on labelled lines ("Expected: ...", "Expected string: ...", "Received value: ...").
+// Anchored to the line start so `expect(received).toBe(expected)` in the first line is not mistaken for them.
+const EXPECTED_RE = /^\s*Expected(?: [a-z]+)?:\s*(.+)$/im;
+const RECEIVED_RE = /^\s*Received(?: [a-z]+)?:\s*(.+)$/im;
 const HTTP_RE = /\b(https?:\/\/[^\s'"<>]+)\b/i;
 const STATUS_RE = /\b(?:status(?: code)?|HTTP)[:\s]*([1-5]\d{2})\b/i;
 const STRICT_COUNT_RE = /resolved to (\d+) elements/i;
 const API_STEP_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD)\s+"?(\/[^"\s]+|https?:\/\/[^"\s]+)"?/i;
 const JSON_MESSAGE_RE = /"(?:message|error|msg)"\s*:\s*"([^"]+)"/i;
-const KNOWN_API_SEGMENTS = [
+const KNOWN_API_SEGMENTS: string[] = [
   "register",
   "login",
   "auth",
@@ -56,59 +53,56 @@ const KNOWN_API_SEGMENTS = [
   "product",
   "products",
 ];
-
 function extract(re: RegExp, text: string): string | undefined {
   const match = text.match(re);
   return (match?.[1] ?? match?.[2])?.trim();
 }
-
-function add(evidence: Evidence[], label: string, value?: string) {
-  if (value) evidence.push({ label, value });
+function add(evidence: Evidence[], label: string, value?: string): void {
+  if (value)
+    evidence.push({ label, value });
 }
-
 function shortTitle(title?: string): string | undefined {
-  if (!title) return undefined;
+  if (!title)
+    return undefined;
   const first = title.split("\n")[0].trim();
   return first.length > 140 ? `${first.slice(0, 137)}...` : first;
 }
-
 function uniqueEvidence(items: Evidence[]): Evidence[] {
   const seen = new Set<string>();
   return items.filter((item) => {
     const key = `${item.label}:${item.value}`;
-    if (seen.has(key) || !item.value) return false;
+    if (seen.has(key) || !item.value)
+      return false;
     seen.add(key);
     return true;
   });
 }
-
 function firstLine(text: string): string {
   return text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
 }
-
-function isLocatorWait(ctx: RuleContext): boolean {
+function isLocatorWait(ctx: Context): boolean {
   return /waiting for (?:locator|getBy)|locator\.\w+:|Error: locator\./i.test(ctx.haystack);
 }
-
-function lastApiCallFromSteps(steps: AttemptSnapshot["steps"]): ApiCallSnapshot | undefined {
+function lastApiCallFromSteps(steps: StepSnapshot[]): ApiCallSnapshot | undefined {
   const failedAt = [...steps].map((step, index) => ({ step, index })).reverse().find((item) => item.step.error)?.index
     ?? steps.length - 1;
   for (let index = failedAt; index >= 0; index -= 1) {
     const match = steps[index].title.match(API_STEP_RE);
-    if (match) return { method: match[1].toUpperCase(), path: match[2] };
+    if (match)
+      return { method: match[1].toUpperCase(), path: match[2] };
   }
 }
-
 function pathSegment(path: string): string {
   return path.replace(/https?:\/\/[^/]+/i, "").split("/").filter(Boolean).pop() ?? path;
 }
-
 function levenshtein(a: string, b: string): number {
   const rows = a.length + 1;
   const cols = b.length + 1;
-  const grid = Array.from({ length: rows }, () => Array(cols).fill(0));
-  for (let i = 0; i < rows; i += 1) grid[i][0] = i;
-  for (let j = 0; j < cols; j += 1) grid[0][j] = j;
+  const grid = Array.from({ length: rows }, () => Array<number>(cols).fill(0));
+  for (let i = 0; i < rows; i += 1)
+    grid[i][0] = i;
+  for (let j = 0; j < cols; j += 1)
+    grid[0][j] = j;
   for (let i = 1; i < rows; i += 1) {
     for (let j = 1; j < cols; j += 1) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
@@ -117,28 +111,26 @@ function levenshtein(a: string, b: string): number {
   }
   return grid[a.length][b.length];
 }
-
 function likelyTypo(path: string): string | undefined {
   const segment = pathSegment(path).toLowerCase();
   let best: { name: string; distance: number } | undefined;
   for (const known of KNOWN_API_SEGMENTS) {
     const distance = levenshtein(segment, known);
-    if (distance === 0) return undefined;
-    if (distance <= 2 && (!best || distance < best.distance)) best = { name: known, distance };
+    if (distance === 0)
+      return undefined;
+    if (distance <= 2 && (!best || distance < best.distance))
+      best = { name: known, distance };
   }
   return best?.name;
 }
-
-function locatorOf(ctx: RuleContext): string | undefined {
+function locatorOf(ctx: Context): string | undefined {
   return extract(LOCATOR_RE, ctx.haystack);
 }
-
-function waitBudget(ctx: RuleContext): string | undefined {
+function waitBudget(ctx: Context): string | undefined {
   const ms = extract(TIMEOUT_RE, ctx.haystack);
   return ms ? `${ms}ms` : undefined;
 }
-
-function baseEvidence(ctx: RuleContext): Evidence[] {
+function baseEvidence(ctx: Context): Evidence[] {
   const evidence: Evidence[] = [];
   add(evidence, "Locator", locatorOf(ctx));
   add(evidence, "Wait budget", waitBudget(ctx));
@@ -146,68 +138,56 @@ function baseEvidence(ctx: RuleContext): Evidence[] {
   add(evidence, "Failed step", shortTitle(ctx.lastFailedStep));
   add(evidence, "Error location", ctx.errorLocation);
   add(evidence, "Source", ctx.file);
-  if (ctx.inHook) add(evidence, "Scope", "hook / fixture");
+  if (ctx.inHook)
+    add(evidence, "Scope", "hook / fixture");
   return evidence;
 }
-
 function isApiSource(text: string): boolean {
   return /apiPages[/\\]|[/\\]api[/\\]|api-client|ApiComponent|expectOk/i.test(text);
 }
-
-function isHttpFailureMessage(ctx: RuleContext): boolean {
+function isHttpFailureMessage(ctx: Context): boolean {
   return /\bfailed: HTTP [1-5]\d{2}\b/i.test(ctx.message);
 }
-
-function isApiBodyAssertion(ctx: RuleContext): boolean {
-  if (isHttpFailureMessage(ctx)) return false;
-  return /toHaveText|toHaveProperty|toMatchObject|toStrictEqual|toEqual|toContain|toHaveLength|toMatch\(|toBe\(|toBeTruthy|toBeFalsy|toBeDefined|toBeUndefined/i.test(
-    ctx.haystack,
-  );
+function isApiBodyAssertion(ctx: Context): boolean {
+  if (isHttpFailureMessage(ctx))
+    return false;
+  return /toHaveText|toHaveProperty|toMatchObject|toStrictEqual|toEqual|toContain|toHaveLength|toMatch\(|toBe\(|toBeTruthy|toBeFalsy|toBeDefined|toBeUndefined/i.test(ctx.haystack);
 }
-
-function isApiFailure(ctx: RuleContext): boolean {
-  if (isLocatorWait(ctx)) return false;
-  if (isApiSource(ctx.stack) || isApiSource(ctx.snippet)) return true;
-  if (isHttpFailureMessage(ctx)) return true;
-  if (/\.ok\(\)/.test(ctx.haystack) && ctx.lastApiCall) return true;
-  if (ctx.lastFailedStep && API_STEP_RE.test(ctx.lastFailedStep)) return true;
-  return Boolean(
-    ctx.lastApiCall &&
-      /Expect "toBeTruthy"|expect\(received\)\.toBeTruthy/i.test(ctx.haystack) &&
-      /createUser|userLogin|apiContext|APIRequest|apiPages|expectOk/i.test(ctx.haystack),
-  );
+function isApiFailure(ctx: Context): boolean {
+  if (isLocatorWait(ctx))
+    return false;
+  if (isApiSource(ctx.stack) || isApiSource(ctx.snippet))
+    return true;
+  if (isHttpFailureMessage(ctx))
+    return true;
+  if (/\.ok\(\)/.test(ctx.haystack) && ctx.lastApiCall)
+    return true;
+  if (ctx.lastFailedStep && API_STEP_RE.test(ctx.lastFailedStep))
+    return true;
+  return Boolean(ctx.lastApiCall &&
+    /Expect "toBeTruthy"|expect\(received\)\.toBeTruthy/i.test(ctx.haystack) &&
+    /createUser|userLogin|apiContext|APIRequest|apiPages|expectOk/i.test(ctx.haystack));
 }
-
-function apiEvidence(ctx: RuleContext): Evidence[] {
+function apiEvidence(ctx: Context): Evidence[] {
   const evidence = baseEvidence(ctx);
   add(evidence, "Method", ctx.lastApiCall?.method);
   add(evidence, "Endpoint", ctx.lastApiCall?.path);
   add(evidence, "Status", extract(STATUS_RE, ctx.haystack));
   add(evidence, "URL", extract(HTTP_RE, ctx.haystack));
-  add(
-    evidence,
-    "API message",
-    extract(JSON_MESSAGE_RE, ctx.haystack) ?? extract(/<pre>([^<]+)<\/pre>/i, ctx.haystack),
-  );
+  add(evidence, "API message", extract(JSON_MESSAGE_RE, ctx.haystack) ?? extract(/<pre>([^<]+)<\/pre>/i, ctx.haystack));
   add(evidence, "Likely intended path", ctx.lastApiCall ? likelyTypo(ctx.lastApiCall.path) : undefined);
   add(evidence, "Expected", extract(EXPECTED_RE, ctx.haystack));
   add(evidence, "Received", extract(RECEIVED_RE, ctx.haystack));
-  add(
-    evidence,
-    "Matcher",
-    extract(/expect\(received\)\.(to[A-Za-z]+)/i, ctx.haystack) ??
-      extract(/\.(toHaveText|toHaveProperty|toMatchObject|toStrictEqual|toEqual|toContain|toHaveLength|toBe)\(/, ctx.haystack) ??
-      (/toHaveText can be only used/i.test(ctx.haystack) ? "toHaveText" : undefined),
-  );
+  add(evidence, "Matcher", extract(/expect\(received\)\.(to[A-Za-z]+)/i, ctx.haystack) ??
+    extract(/\.(toHaveText|toHaveProperty|toMatchObject|toStrictEqual|toEqual|toContain|toHaveLength|toBe)\(/, ctx.haystack) ??
+    (/toHaveText can be only used/i.test(ctx.haystack) ? "toHaveText" : undefined));
   return uniqueEvidence(evidence);
 }
-
-function apiStatus(ctx: RuleContext): number | undefined {
+function apiStatus(ctx: Context): number | undefined {
   const raw = extract(STATUS_RE, ctx.haystack);
   return raw ? Number(raw) : undefined;
 }
-
-function classifyApiBody(ctx: RuleContext, evidence: Evidence[], call: string): Classification {
+function classifyApiBody(ctx: Context, evidence: Evidence[], call: string): Classification {
   const matcher = evidence.find((item) => item.label === "Matcher")?.value ?? "expect";
   const expected = evidence.find((item) => item.label === "Expected")?.value;
   const received = evidence.find((item) => item.label === "Received")?.value;
@@ -216,13 +196,12 @@ function classifyApiBody(ctx: RuleContext, evidence: Evidence[], call: string): 
     `${call} returned 2xx (status check passed). The failure is an assertion on the response body.`,
   ];
   if (wrongMatcher) {
-    summaryParts.push(
-      `${matcher} is a UI/locator matcher. Assert JSON fields (for example expect(body.message).toBe("Login Successfully") or expect(body).toMatchObject({...})).`,
-    );
+    summaryParts.push(`${matcher} is a UI/locator matcher. Assert JSON fields (for example expect(body.message).toBe("Login Successfully") or expect(body).toMatchObject({...})).`);
   }
   if (expected && received) {
     summaryParts.push(`Expected ${expected}, received ${received}.`);
-  } else if (expected) {
+  }
+  else if (expected) {
     summaryParts.push(`The assertion expected ${expected}.`);
   }
   return {
@@ -237,21 +216,20 @@ function classifyApiBody(ctx: RuleContext, evidence: Evidence[], call: string): 
     evidence,
     nextSteps: wrongMatcher
       ? [
-          "Keep expectOk for status, then assert JSON keys (message, token, userId).",
-          "Do not use toHaveText/toBeVisible on API response objects.",
-        ]
+        "Keep expectOk for status, then assert JSON keys (message, token, userId).",
+        "Do not use toHaveText/toBeVisible on API response objects.",
+      ]
       : [
-          "Print or attach response.json() and compare expected vs received fields.",
-          "If the product payload is correct, update the oracle; if not, file it as a contract bug.",
-        ],
+        "Print or attach response.json() and compare expected vs received fields.",
+        "If the product payload is correct, update the oracle; if not, file it as a contract bug.",
+      ],
     avoid: [
       "Do not treat this as a non-2xx failure — the request already succeeded.",
       "Do not change locators or timeouts; this is an API payload assertion.",
     ],
   };
 }
-
-function classifyApi(ctx: RuleContext): Classification {
+function classifyApi(ctx: Context): Classification {
   const evidence = apiEvidence(ctx);
   const status = apiStatus(ctx);
   const endpoint = ctx.lastApiCall?.path ?? "the API";
@@ -265,7 +243,6 @@ function classifyApi(ctx: RuleContext): Classification {
   const symptom = status
     ? `${call} completed with HTTP ${status}.`
     : `${call} did not return an OK response.`;
-
   if (status === 404) {
     return {
       category: "api",
@@ -375,8 +352,7 @@ function classifyApi(ctx: RuleContext): Classification {
     avoid: ["Do not collapse a status failure into a locator or timeout issue."],
   };
 }
-
-const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleContext) => Classification }> = [
+const rules: Rule[] = [
   {
     match: (ctx) => /toHaveScreenshot|toMatchSnapshot|screenshot comparison/i.test(ctx.haystack),
     classify: (ctx) => ({
@@ -420,8 +396,7 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
     },
   },
   {
-    match: (ctx) =>
-      /Element is not attached to the DOM|Frame was detached|Execution context was destroyed/i.test(ctx.haystack),
+    match: (ctx) => /Element is not attached to the DOM|Frame was detached|Execution context was destroyed/i.test(ctx.haystack),
     classify: (ctx) => ({
       category: "detached",
       layer: "product",
@@ -438,10 +413,7 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
     }),
   },
   {
-    match: (ctx) =>
-      /net::ERR_|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_CERT|ERR_SSL|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up/i.test(
-        ctx.haystack,
-      ),
+    match: (ctx) => /net::ERR_|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_CERT|ERR_SSL|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up/i.test(ctx.haystack),
     classify: (ctx) => {
       const evidence = baseEvidence(ctx);
       add(evidence, "URL", extract(HTTP_RE, ctx.haystack));
@@ -504,8 +476,7 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
     }),
   },
   {
-    match: (ctx) =>
-      /intercepts pointer events|covered by another element|outside of the viewport/i.test(ctx.haystack),
+    match: (ctx) => /intercepts pointer events|covered by another element|outside of the viewport/i.test(ctx.haystack),
     classify: (ctx) => {
       const locator = locatorOf(ctx);
       return {
@@ -527,8 +498,7 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
     },
   },
   {
-    match: (ctx) =>
-      /not visible|toBeVisible\(\) failed|Received: hidden|opacity:\s*0/i.test(ctx.haystack),
+    match: (ctx) => /not visible|toBeVisible\(\) failed|Received: hidden|opacity:\s*0/i.test(ctx.haystack),
     classify: (ctx) => {
       const locator = locatorOf(ctx);
       return {
@@ -567,8 +537,7 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
     }),
   },
   {
-    match: (ctx) =>
-      /Target page, context or browser has been closed|Browser closed|Page closed/i.test(ctx.haystack),
+    match: (ctx) => /Target page, context or browser has been closed|Browser closed|Page closed/i.test(ctx.haystack),
     classify: (ctx) => ({
       category: "page-closed",
       layer: "test",
@@ -585,8 +554,7 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
     }),
   },
   {
-    match: (ctx) =>
-      isLocatorWait(ctx) || /element\(s\) not found/i.test(ctx.haystack),
+    match: (ctx) => isLocatorWait(ctx) || /element\(s\) not found/i.test(ctx.haystack),
     classify: (ctx) => {
       const locator = locatorOf(ctx);
       const budget = waitBudget(ctx);
@@ -668,10 +636,9 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
         layer: "product",
         title: "Assertion did not match observed value",
         symptom: "An expect() compared two values and they differed.",
-        summary:
-          expected && received
-            ? `Expected ${expected}, received ${received}. Decide whether product or test oracle is wrong.`
-            : "The assertion oracle did not match the application output.",
+        summary: expected && received
+          ? `Expected ${expected}, received ${received}. Decide whether product or test oracle is wrong.`
+          : "The assertion oracle did not match the application output.",
         confidence: 87,
         evidence,
         nextSteps: [
@@ -683,8 +650,7 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
     },
   },
   {
-    match: (ctx) =>
-      ctx.inHook ||
+    match: (ctx) => ctx.inHook ||
       /worker process|beforeEach|afterEach|beforeAll|afterAll/i.test(ctx.haystack),
     classify: (ctx) => ({
       category: "fixture",
@@ -702,10 +668,7 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
     }),
   },
   {
-    match: (ctx) =>
-      /TypeError|ReferenceError|SyntaxError|Cannot read propert|is not a function|is not defined/i.test(
-        ctx.haystack,
-      ),
+    match: (ctx) => /TypeError|ReferenceError|SyntaxError|Cannot read propert|is not a function|is not defined/i.test(ctx.haystack),
     classify: (ctx) => ({
       category: "runtime",
       layer: "test",
@@ -722,8 +685,7 @@ const rules: Array<{ match: (ctx: RuleContext) => boolean; classify: (ctx: RuleC
     }),
   },
 ];
-
-function buildContext(test: TestSnapshot, attempt: AttemptSnapshot): RuleContext {
+function buildContext(test: TestSnapshot, attempt: AttemptSnapshot): Context {
   const message = attempt.errorMessage ?? "";
   const stack = attempt.errorStack ?? "";
   const snippet = attempt.errorSnippet ?? "";
@@ -754,25 +716,12 @@ function buildContext(test: TestSnapshot, attempt: AttemptSnapshot): RuleContext
     inHook: Boolean(inHook),
   };
 }
-
-function normalizeSignature(text: string): string {
-  return text
-    .replace(/https?:\/\/[^\s'"]+/g, "<url>")
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<id>")
-    .replace(/\b\d+ms\b/g, "<timeout>")
-    .replace(/\b\d+\b/g, "<n>")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 180)
-    .toLowerCase();
-}
-
 export function analyzeFailure(test: TestSnapshot, attempt: AttemptSnapshot): RootCause {
   const ctx = buildContext(test, attempt);
   const matched = rules.find((rule) => rule.match(ctx));
-  const classified = matched?.classify(ctx) ?? {
-    category: "unknown" as const,
-    layer: "test" as const,
+  const classified: Classification = matched?.classify(ctx) ?? {
+    category: "unknown",
+    layer: "test",
     title: "Unclassified failure",
     symptom: ctx.firstLine || "Playwright reported an error without a known pattern.",
     summary: "No heuristic matched. Use the stack, last passed step, and error location.",
@@ -784,29 +733,23 @@ export function analyzeFailure(test: TestSnapshot, attempt: AttemptSnapshot): Ro
     ],
     avoid: ["Do not guess a timeout fix without reading the error."],
   };
-
   const key = classified.evidence.find((item) => item.label === "Endpoint")?.value
     ?? classified.evidence.find((item) => item.label === "Locator")?.value
     ?? "";
-
   return {
     ...classified,
     evidence: uniqueEvidence(classified.evidence),
     signature: `${classified.category}|${key}|${normalizeSignature(classified.title)}`,
   };
 }
-
 export function clusterFailures(tests: TestSnapshot[]): ClusterSnapshot[] {
-  const failed = tests.filter(
-    (test) => test.rootCause && (test.status === "failed" || test.status === "timedOut"),
-  );
+  const failed = tests.filter((test) => test.rootCause && (test.status === "failed" || test.status === "timedOut"));
   const groups = new Map<string, TestSnapshot[]>();
   for (const test of failed) {
     const list = groups.get(test.rootCause!.signature) ?? [];
     list.push(test);
     groups.set(test.rootCause!.signature, list);
   }
-
   const clusters: ClusterSnapshot[] = [];
   for (const members of groups.values()) {
     const sample = members[0].rootCause!;
@@ -823,9 +766,7 @@ export function clusterFailures(tests: TestSnapshot[]): ClusterSnapshot[] {
       title: sample.title,
       symptom: sample.symptom,
       summary: sample.summary,
-      confidence: Math.round(
-        members.reduce((sum, member) => sum + (member.rootCause?.confidence ?? 0), 0) / members.length,
-      ),
+      confidence: Math.round(members.reduce((sum, member) => sum + (member.rootCause?.confidence ?? 0), 0) / members.length),
       count: members.length,
       impact: failed.length ? members.length / failed.length : 0,
       nextSteps: sample.nextSteps,
@@ -835,4 +776,72 @@ export function clusterFailures(tests: TestSnapshot[]): ClusterSnapshot[] {
     });
   }
   return clusters.sort((a, b) => b.count - a.count || b.confidence - a.confidence);
+}
+
+/** One diagnostic rule that applies to a failed attempt. */
+export type DiagnosticFinding = { category: DiagnosticCategory; summary: string };
+
+export type AttemptDiagnosis = {
+  findings: DiagnosticFinding[];
+  /** Security-relevant: auth/role checks, 401/403, or a test tagged as security/sensitive. */
+  sensitive: boolean;
+  httpStatus?: number;
+};
+
+const LOCATOR_FAMILY = new Set(["locator", "strict-mode", "visibility", "interactivity", "detached"]);
+const SENSITIVE_TEXT_RE = /\b(security|sensitive|privilege|escalation|permissions?|rbac|roles?)\b/i;
+const SENSITIVE_VALUE_RE = /\b(admin|superuser|root|role|permission|privilege)\b/i;
+const NOT_FOUND_RE = /element\(s\) not found/i;
+
+/**
+ * Every diagnostic that applies to one failed attempt. A single failure can match several:
+ * `expect(response.status()).toBe(400)` on an API call is both an ASSERTION and an API diagnostic.
+ */
+export function diagnoseAttempt(test: TestSnapshot, attempt: AttemptSnapshot, cause: RootCause): AttemptDiagnosis {
+  const ctx = buildContext(test, attempt);
+  const category = cause.category;
+  const expected = extract(EXPECTED_RE, ctx.message);
+  const received = extract(RECEIVED_RE, ctx.message);
+  // `expect(response.status()).toBe(400)` after an API call: both values are HTTP status codes.
+  const statusPair = Boolean(ctx.lastApiCall || /\.status\(\)/.test(ctx.snippet))
+    && [expected, received].every((value) => value !== undefined && /^[1-5]\d{2}$/.test(value));
+  const httpStatus = statusPair ? Number(received) : apiStatus(ctx);
+  const findings: DiagnosticFinding[] = [];
+  const push = (item: DiagnosticFinding) => {
+    if (!findings.some((existing) => existing.category === item.category)) findings.push(item);
+  };
+
+  const isAssertion = category === "assertion" || category === "screenshot"
+    || (/\bexpect\(/.test(ctx.message) && !(received && NOT_FOUND_RE.test(received)) && category !== "test-timeout");
+  if (isAssertion) {
+    push({
+      category: "ASSERTION",
+      summary: expected !== undefined && received !== undefined
+        ? `The check expected ${expected} but got ${received}`
+        : cause.symptom || cause.title,
+    });
+  }
+  const call = ctx.lastApiCall ? `${ctx.lastApiCall.method} ${ctx.lastApiCall.path}` : undefined;
+  if (category === "api" || statusPair || isApiFailure(ctx) || (category === "auth" && call)) {
+    push({
+      category: "API",
+      summary: [call ?? "API call", httpStatus ? `returned HTTP ${httpStatus}` : "failed"].join(" ") + (cause.category === "api" ? `: ${cause.summary}` : ""),
+    });
+  }
+  if (LOCATOR_FAMILY.has(category)) {
+    const locator = locatorOf(ctx);
+    push({ category: "LOCATOR", summary: locator ? `${locator}: ${cause.title}` : cause.title });
+  }
+  if (category === "test-timeout" || category === "wait" || (category === "navigation" && TIMEOUT_RE.test(ctx.message))) {
+    push({ category: "TIMEOUT", summary: cause.symptom || cause.title });
+  }
+  if (category === "network") push({ category: "NETWORK", summary: cause.summary || cause.title });
+  if (!findings.length) push({ category: "OTHER", summary: cause.title });
+
+  const sensitive = category === "auth"
+    || httpStatus === 401 || httpStatus === 403
+    || SENSITIVE_TEXT_RE.test(test.title)
+    || test.tags.some((tag) => SENSITIVE_TEXT_RE.test(tag))
+    || [expected, received].some((value) => value !== undefined && SENSITIVE_VALUE_RE.test(value));
+  return { findings, sensitive, httpStatus };
 }

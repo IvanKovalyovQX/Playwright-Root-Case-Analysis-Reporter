@@ -1,4 +1,4 @@
-import { copyFile, mkdir, unlink, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import type {
@@ -11,32 +11,44 @@ import type {
   TestResult,
   TestStep,
 } from "@playwright/test/reporter";
-import { analyzeFailure, clusterFailures } from "./analyze";
+import { analyzeFailure, clusterFailures, groupIssues } from "./analyze";
+import { appendHistory, historyEntry, readHistory } from "./history";
 import { renderReport } from "./html";
+import { renderMarkdown } from "./markdown";
+import { redact, truncate } from "./redact";
 import type {
   AttachmentKind,
   AttachmentSnapshot,
   AttemptSnapshot,
   RcaReporterOptions,
   ReportPayload,
+  RunMeta,
+  TextAttachment,
+  TextAttachmentKind,
   StepSnapshot,
   TestSnapshot,
   TestStatus,
 } from "./types";
 
 const DEFAULT_FOLDER = "rca-report";
+/** Text attachments larger than this on disk are not inlined at all. */
+const MAX_TEXT_SOURCE_BYTES = 1024 * 1024;
+
+type Attachment = TestResult["attachments"][number];
 
 export default class RcaReporter implements Reporter {
   private readonly outputFolder: string;
-  private readonly open: RcaReporterOptions["open"];
+  private readonly open: NonNullable<RcaReporterOptions["open"]>;
   private readonly title: string;
   private startedAt = Date.now();
   private config?: FullConfig;
   private readonly tests = new Map<string, TestSnapshot>();
 
   constructor(options: RcaReporterOptions = {}) {
-    this.outputFolder = options.outputFolder ?? DEFAULT_FOLDER;
-    this.open = options.open ?? "on-failure";
+    // RCA_OUTPUT_FOLDER (e.g. heal validation runs, where `--reporter` can't pass options): write there, never open.
+    const override = process.env.RCA_OUTPUT_FOLDER?.trim();
+    this.outputFolder = override || options.outputFolder || DEFAULT_FOLDER;
+    this.open = override ? "never" : options.open ?? "on-failure";
     this.title = options.title ?? "Root cause report";
   }
 
@@ -53,6 +65,7 @@ export default class RcaReporter implements Reporter {
     const id = test.id;
     const existing = this.tests.get(id);
     const attempt = await this.toAttempt(test, result);
+
     if (existing) {
       existing.attempts.push(attempt);
       existing.status = attempt.status;
@@ -78,6 +91,7 @@ export default class RcaReporter implements Reporter {
       flaky: test.outcome() === "flaky",
       durationMs: attempt.durationMs,
       attempts: [attempt],
+      healed: test.annotations?.some((annotation) => annotation.type === "healed") || undefined,
     };
     snapshot.rootCause = rootCauseFor(snapshot);
     this.tests.set(id, snapshot);
@@ -98,10 +112,11 @@ export default class RcaReporter implements Reporter {
       errorLocation: error?.location
         ? `${relativeFile(error.location.file)}:${error.location.line}:${error.location.column}`
         : undefined,
-      steps: flattenSteps(result.steps),
+      steps: flattenSteps(result.steps, new Date(result.startTime).getTime()),
       stdout: readStdio(result.stdout),
       stderr: readStdio(result.stderr),
       attachments: await this.copyAttachments(test, result),
+      textAttachments: await readTextAttachments(result.attachments),
     };
   }
 
@@ -131,6 +146,7 @@ export default class RcaReporter implements Reporter {
     const copied: AttachmentSnapshot[] = [];
     let index = 0;
     const skipScreenshot = isLikelyApiFailure(result);
+
     for (const attachment of result.attachments) {
       const kind = attachmentKind(attachment);
       if (skipScreenshot && kind === "screenshot") continue;
@@ -197,12 +213,23 @@ export default class RcaReporter implements Reporter {
       totals,
       clusters: clusterFailures(tests),
       tests,
+      meta: runMeta(),
     };
+    const { issues, rawDiagnostics } = groupIssues(tests);
+    payload.issues = issues;
+    payload.rawDiagnostics = rawDiagnostics;
 
     const folder = path.resolve(this.outputFolder);
     await mkdir(folder, { recursive: true });
+    const historyFile = path.join(folder, "history.json");
+    const history = appendHistory(readHistory(historyFile), historyEntry(payload));
     await writeFile(path.join(folder, "data.json"), JSON.stringify(payload, null, 2), "utf8");
-    await writeFile(path.join(folder, "index.html"), renderReport(payload), "utf8");
+    await writeFile(historyFile, JSON.stringify(history), "utf8");
+    await writeFile(path.join(folder, "index.html"), renderReport(payload, { history }), "utf8");
+    const markdown = renderMarkdown(payload, { reportUrl: process.env.RCA_REPORT_URL || undefined });
+    await writeFile(path.join(folder, "summary.md"), markdown, "utf8");
+    // GitHub Actions: show the summary on the run page. Other CI systems can use summary.md.
+    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `${markdown}\n`, "utf8");
 
     const reportPath = path.join(folder, "index.html");
     printRcaSummary(payload.clusters, totals.tests);
@@ -252,7 +279,7 @@ function isLikelyApiFailure(result: TestResult): boolean {
     || /\bfailed: HTTP [1-5]\d{2}\b/i.test(blob);
 }
 
-function attachmentKind(attachment: { name: string; contentType: string }): AttachmentKind {
+function attachmentKind(attachment: Attachment): AttachmentKind {
   const name = attachment.name.toLowerCase();
   const type = attachment.contentType.toLowerCase();
   if (type.startsWith("image/") || name.includes("screenshot")) return "screenshot";
@@ -261,7 +288,7 @@ function attachmentKind(attachment: { name: string; contentType: string }): Atta
   return "other";
 }
 
-function extensionFor(attachment: { name: string; contentType: string; path?: string }): string {
+function extensionFor(attachment: Attachment): string {
   if (attachment.path) {
     const ext = path.extname(attachment.path);
     if (ext) return ext;
@@ -288,20 +315,65 @@ function errorSnippet(error?: TestError): string | undefined {
   return typeof snippet === "string" ? snippet : undefined;
 }
 
-function flattenSteps(steps: TestStep[], acc: StepSnapshot[] = []): StepSnapshot[] {
+function flattenSteps(steps: TestStep[], startedAt: number, depth = 0, acc: StepSnapshot[] = []): StepSnapshot[] {
   for (const step of steps) {
+    const start = step.startTime ? new Date(step.startTime).getTime() : NaN;
     acc.push({
       title: step.title,
       category: step.category,
       durationMs: step.duration,
       error: stripAnsi(step.error?.message),
+      offsetMs: Number.isFinite(start) && Number.isFinite(startedAt) ? Math.max(0, start - startedAt) : undefined,
+      depth,
     });
-    if (step.steps?.length) flattenSteps(step.steps, acc);
+    if (step.steps?.length) flattenSteps(step.steps, startedAt, depth + 1, acc);
   }
   return acc;
 }
 
-function readStdio(chunks: TestResult["stdout"]): string | undefined {
+function textAttachmentKind(attachment: Attachment): TextAttachmentKind | undefined {
+  const type = attachment.contentType.toLowerCase();
+  const name = attachment.name.toLowerCase();
+  const isText = type.startsWith("text/") || type.includes("json") || type.includes("xml") || type.includes("yaml") || type.includes("markdown");
+  if (!isText) return undefined;
+  if (/request|payload/.test(name)) return "request";
+  if (/response|body/.test(name)) return "response";
+  if (/error-context|aria|snapshot|dom/.test(name)) return "dom";
+  return "other";
+}
+
+/** Small text attachments (API payloads, error context) inlined into the report: redacted, at most 8 KB each. */
+async function readTextAttachments(attachments: Attachment[]): Promise<TextAttachment[] | undefined> {
+  const texts: TextAttachment[] = [];
+  for (const attachment of attachments) {
+    const kind = textAttachmentKind(attachment);
+    if (!kind) continue;
+    try {
+      let raw: string | undefined;
+      if (attachment.body) raw = Buffer.from(attachment.body).toString("utf8");
+      else if (attachment.path && (await stat(attachment.path)).size <= MAX_TEXT_SOURCE_BYTES) raw = await readFile(attachment.path, "utf8");
+      if (!raw?.trim()) continue;
+      const { text, truncated } = truncate(redact(stripAnsi(raw) ?? ""));
+      texts.push({ name: attachment.name, contentType: attachment.contentType, kind, text, truncated });
+    } catch {
+      // A missing or unreadable attachment is not worth failing the report over.
+    }
+  }
+  return texts.length ? texts : undefined;
+}
+
+/** Run number, branch and commit from CI variables (GitHub Actions or the generic RCA_* overrides). */
+function runMeta(): RunMeta | undefined {
+  const env = process.env;
+  const meta: RunMeta = {
+    runId: env.RCA_RUN_ID || env.GITHUB_RUN_NUMBER || undefined,
+    branch: env.RCA_BRANCH || env.GITHUB_HEAD_REF || env.GITHUB_REF_NAME || undefined,
+    commit: env.RCA_COMMIT || env.GITHUB_SHA || undefined,
+  };
+  return Object.values(meta).some(Boolean) ? meta : undefined;
+}
+
+function readStdio(chunks: Array<string | Buffer>): string | undefined {
   if (!chunks?.length) return undefined;
   const text = chunks
     .map((chunk) => (typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8")))
